@@ -1,0 +1,703 @@
+---
+title: "Trzeci"
+author: "Jan Miklaszewski"
+date: "2025-12-02"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(lmtest)    
+library(nortest)   
+library(car)       
+library(sandwich)  
+library(AER)       
+library(ggplot2)
+library(gridExtra)
+library(broom)
+library(olsrr)
+library(dplyr)
+```
+
+
+```{r}
+
+
+# Zwykłe LDA
+
+
+prepare_for_lda <- function(df, column) {
+df %>%
+mutate(doc_id = row_number()) %>%
+select(doc_id, {{column}}) %>%
+filter(!is.na({{column}}) & {{column}} != "") %>%
+unnest_tokens(word, {{column}}) %>%
+anti_join(stop_words) %>%
+mutate(word = lemmatize_words(word)) %>%
+filter(str_detect(word, "^[a-ząćęłńóśźż]+$")) %>%
+count(doc_id, word) %>%
+cast_dtm(doc_id, word, n)
+}
+
+dtm_it <- prepare_for_lda(it, pros)
+dtm_data <- prepare_for_lda(data, pros)
+
+lda_it <- LDA(dtm_it, k = 6)
+lda_data <- LDA(dtm_data, k = 6)
+
+top_terms_it <- tidy(lda_it, "beta") %>% group_by(topic) %>% slice_max(beta, n = 10)
+top_terms_data <- tidy(lda_data, "beta") %>% group_by(topic) %>% slice_max(beta, n = 10)
+
+top_terms_it
+top_terms_data
+
+```
+
+```{r}
+#
+# 1) CUSTOM STOPWORDS  LDA
+
+
+stop_custom <- c(
+  stopwords("en"),
+  "company","team","people","environment","culture","life","balance",
+  "employees","employee","work","working","job","role","tasks",
+  "manager","management","project","projects","office",
+  "good","great","nice","lot","many","much",
+  "time","hours","hour",
+  "benefits","benefit",
+  "salary","pay","paid","money","compensation",
+  "learn","learning","opportunity","opportunities",
+  "technology","technologies","tech",
+  "experience","experiences"
+)
+
+
+
+prepare_for_lda <- function(df, text_col){
+
+  # tokenizacja
+  tokens <- df %>%
+    select(text = {{text_col}}) %>%
+    unnest_tokens(word, text) %>%
+    filter(!word %in% stop_custom) %>%
+    filter(!str_detect(word, "^[0-9]+$")) %>%      
+    filter(str_length(word) > 2)                   
+
+  # filtr słów zbyt rzadkich i zbyt częstych
+  tokens <- tokens %>%
+    count(word, sort = TRUE) %>%
+    filter(n >= 20, n <= nrow(df) * 0.3) %>%        
+    inner_join(tokens, by = "word")
+
+  
+  tfidf <- tokens %>%
+    count(document = row_number(), word) %>%
+    bind_tf_idf(word, document, n) %>%
+    filter(tf_idf > quantile(tf_idf, 0.30))         # usunięcie 70% najmniej informatywnych słów
+
+  tfidf
+}
+
+
+
+prepare_dtm <- function(tfidf){
+  dtm <- tfidf %>%
+    cast_dtm(document, word, n)
+  dtm
+}
+
+
+#  LDA Z 15 TEMATAMI 
+
+run_lda <- function(dtm, k = 15){
+  LDA(dtm, k = k, control = list(seed = 1234))
+}
+
+
+# TOP TERM
+
+extract_top_terms <- function(model, n = 10){
+  tidy(model, matrix = "beta") %>%
+    group_by(topic) %>%
+    slice_max(beta, n = n) %>%
+    arrange(topic, -beta)
+}
+
+
+#  IT
+
+
+tfidf_it <- prepare_for_lda(it, pros)
+dtm_it   <- prepare_dtm(tfidf_it)
+lda_it   <- run_lda(dtm_it, k = 15)
+top_it   <- extract_top_terms(lda_it, n = 10)
+top_it
+
+
+#  DATA
+
+
+tfidf_data <- prepare_for_lda(data, pros)
+dtm_data   <- prepare_dtm(tfidf_data)
+lda_data   <- run_lda(dtm_data, k = 15)
+top_data   <- extract_top_terms(lda_data, n = 10)
+top_data
+
+```
+
+
+
+# MODELE I TESTY DIAGNOSTYCZNE - IT i DATA
+
+
+```{r}
+full_formula <- as.formula(
+  paste0(
+    "rating ~ ",
+    "`Culture...Values` + ",
+    "`Diversity...Inclusion` + ",
+    "`Career.Opportunities` + ",
+    "`Compensation.and.Benefits` + ",
+    "`Senior.Management` + ",
+    "`Work.Life.Balance`"
+  )
+)
+
+#  liniar regression  models
+model_full_it   <- lm(full_formula, data = it)
+model_full_data <- lm(full_formula, data = data)
+
+#  step seelection 
+model_null_it <- lm(rating ~ 1, data = it)
+model_null_data <- lm(rating ~ 1, data = data)
+
+model_forward_it <- step(model_null_it, scope = list(lower = ~1, upper = full_formula),
+                         direction = "forward", trace = 0)
+model_forward_data <- step(model_null_data, scope = list(lower = ~1, upper = full_formula),
+                           direction = "forward", trace = 0)
+
+# backward
+model_backward_it <- step(model_full_it, direction = "backward", trace = 0)
+model_backward_data <- step(model_full_data, direction = "backward", trace = 0)
+
+summary(model_full_it)
+summary(model_forward_it)
+summary(model_backward_it)
+
+summary(model_full_data)
+summary(model_forward_data)
+summary(model_backward_data)
+
+```
+Modele nie różnią się między sobą ze wzglęu ma mocną korelację ze zmienną objaśnianą i słabo mięzy sobą 
+
+Interpretacja dla IT:
+Najsilniej wpływają:
+
+Predyktor	Wpływ
+Career Opportunities	0.28 (najmocniejszy wpływ)
+Culture & Values	0.22
+Senior Management	0.16
+Compensation & Benefits	0.13
+Work-Life Balance	0.10
+Diversity & Inclusion	0.03 (najsłabszy)
+
+Model wyjaśnia 72.3% wariancji (R² = 0.723
+
+
+
+Interpretacja dla DATA:
+
+Najsilniej wpływają:
+
+Predyktor	Wpływ
+Senior Management	0.246
+Career Opportunities	0.223
+Culture & Values	0.209
+Work-Life Balance	0.109
+Compensation & Benefits	0.084
+Diversity & Inclusion	0.038
+
+Model wyjąsnia 68,7 % wariancji (R^2:  0.6866 )
+
+
+
+```{r}
+#Normality Tests
+
+normality_tests <- function(mod) {
+  r <- residuals(mod)
+  list(
+    shapiro = tryCatch(shapiro.test(r), error = function(e) e),
+    ad      = tryCatch(ad.test(r), error = function(e) e),
+    cvm     = tryCatch(cvm.test(r), error = function(e) e)
+  )
+}
+
+norm_full_it <- normality_tests(model_full_it)
+norm_forward_it <- normality_tests(model_forward_it)
+norm_backward_it <- normality_tests(model_backward_it)
+
+norm_full_data <- normality_tests(model_full_data)
+norm_forward_data <- normality_tests(model_forward_data)
+norm_backward_data <- normality_tests(model_backward_data)
+
+```
+50 000 obserwacji, więc:(prawo wielkich liczb)
+
+test Shapiro–Wilka zawsze odrzuci normalność,
+
+testy AD / CVM zawsze będą “p < 2e−16”,
+
+wykresy Q–Q pokażą minimalne odchylenia, które przy takiej próbie są nieistotne praktycznie.
+
+W regresji liniowej normalność reszt NIE jest wymagana do poprawnej estymacji współczynników β.
+Jest wymagana tylko jeśli chcesz prowadzić dokładne testy t/F — ale dzięki centralnemu twierdzeniu granicznemu przy dużym n:
+
+Rozkład reszt zbliża się asymptotycznie do normalnego, nawet jeśli dane nie są normalne.
+
+
+#Wszystkie testy 
+
+```{r}
+
+# 5.1 BREUSCH–PAGAN — IT
+
+bp_it <- bptest(model_full_it)
+bp_it
+
+```
+
+```{r}
+
+# 5.1 BREUSCH–PAGAN — DATA
+
+bp_data <- bptest(model_full_data)
+bp_data
+
+```
+
+```{r}
+
+# 5.2 WHITE TEST — IT 
+white_it <- bptest(
+  model_full_it,
+  varformula = ~ (Culture...Values + Diversity...Inclusion +
+                   Career.Opportunities + Compensation.and.Benefits +
+                   Senior.Management + Work.Life.Balance)^2 +
+                 I(Culture...Values^2) + I(Diversity...Inclusion^2) +
+                 I(Career.Opportunities^2) + I(Compensation.and.Benefits^2) +
+                 I(Senior.Management^2) + I(Work.Life.Balance^2),
+  data = it_clean,
+  studentize = FALSE
+)
+white_it
+
+```
+
+
+```{r}
+
+# 5.2 WHITE TEST — DATA (quadratic+ interaction)  
+
+white_data <- bptest(
+  model_full_data,
+  varformula = ~ (Culture...Values + Diversity...Inclusion +
+                   Career.Opportunities + Compensation.and.Benefits +
+                   Senior.Management + Work.Life.Balance)^2 +
+                 I(Culture...Values^2) + I(Diversity...Inclusion^2) +
+                 I(Career.Opportunities^2) + I(Compensation.and.Benefits^2) +
+                 I(Senior.Management^2) + I(Work.Life.Balance^2),
+  data = data_clean,
+  studentize = FALSE
+)
+white_data
+
+```
+
+```{r}
+# 5.3 HARRISON–McCABE — IT
+hmc_it <- hmctest(model_full_it)
+hmc_it
+
+```
+
+```{r}
+
+# 5.3 HARRISON–McCABE — DATA
+
+hmc_data <- hmctest(model_full_data)
+hmc_data
+
+```
+
+```{r}
+
+# 5.4 GOLDFELD–QUANDT — IT
+
+gq_it <- gqtest(model_full_it)
+gq_it
+
+```
+
+```{r}
+
+# 5.4 GOLDFELD–QUANDT — DATA
+
+gq_data <- gqtest(model_full_data)
+gq_data
+
+```
+```{r}
+# 5.5 DURBIN–WATSON — IT
+dw_it <- dwtest(model_full_it)
+dw_it
+
+```
+
+```{r}
+
+# 5.5 DURBIN–WATSON — DATA
+
+dw_data <- dwtest(model_full_data)
+dw_data
+
+```
+
+
+```{r}
+# 5.6 BREUSCH–GODFREY — IT
+
+bg_it <- bgtest(model_full_it, order = 6)
+bg_it
+
+```
+
+```{r}
+# 5.6 BREUSCH–GODFREY — DATA
+bg_data <- bgtest(model_full_data, order = 6)
+bg_data
+
+```
+
+
+```{r}
+
+# 6.1 RAINBOW — IT
+rainbow_it <- raintest(model_full_it)
+rainbow_it
+
+```
+
+```{r}
+# 6.1 RAINBOW — DATA
+
+rainbow_data <- raintest(model_full_data)
+rainbow_data
+
+```
+
+```{r}
+
+# 6.2 HARVEY–COLLIER — IT
+
+hc_it <- harvtest(model_full_it)
+hc_it
+
+```
+
+#sprawdzić co się dzieje z tym testem
+#Jeżeli fitted np. oscylują tylko między 2.8 a 3.2 →
+#transformacja może tworzyć wartości bliskie zera →
+#małe zaokrąglenia + centrowanie → wartości ujemne → NaN w sqrt()
+
+```{r}
+# 6.2 HARVEY–COLLIER — DATA
+
+hc_data_fix <- harvtest(
+    model_full_data,
+    order.by = jitter(fitted(model_full_data), factor = 1e6)
+)
+
+
+```
+
+Harvey–Collier jest po prostu za słaby numerycznie  modelu DATA.
+Nie jest to błąd danych — to wada testu.(Harvey–Collier nie potrafi wykonać regresji pomocniczej, bo macierz projektu jest numerycznie singularna dla DATA.Ni emoze ich odwócić bo wchodzą wartości numerycznie bliskie zeru a to oznacza NAN )
+```{r}
+
+# 6.3 RESET — IT
+
+reset_it <- resettest(model_full_it, power = 2:3)
+reset_it
+
+```
+
+```{r}
+# 6.3 RESET — DATA
+
+reset_data <- resettest(model_full_data, power = 2:3)
+reset_data
+
+```
+```{r}
+
+# METRYKI MODELI: MAE, MSE, RMSE, R² i ADJ R²
+
+
+
+MAE <- function(y, pred) mean(abs(y - pred))
+MSE <- function(y, pred) mean((y - pred)^2)
+RMSE <- function(y, pred) sqrt(mean((y - pred)^2))
+
+# ---- IT ----
+pred_it <- predict(model_full_it)
+y_it <- model_full_it$model$rating
+
+mae_it  <- MAE(y_it, pred_it)
+mse_it  <- MSE(y_it, pred_it)
+rmse_it <- RMSE(y_it, pred_it)
+
+r2_it     <- summary(model_full_it)$r.squared
+adjr2_it  <- summary(model_full_it)$adj.r.squared
+
+cat("  IT  MODEL")
+cat("MAE:   ", mae_it,  "\n")
+cat("MSE:   ", mse_it,  "\n")
+cat("RMSE:  ", rmse_it, "\n")
+cat("R²:    ", r2_it,   "\n")
+cat("Adj R²:", adjr2_it,"\n\n")
+
+# DATA 
+pred_data <- predict(model_full_data)
+y_data <- model_full_data$model$rating
+
+mae_data  <- MAE(y_data, pred_data)
+mse_data  <- MSE(y_data, pred_data)
+rmse_data <- RMSE(y_data, pred_data)
+
+r2_data     <- summary(model_full_data)$r.squared
+adjr2_data  <- summary(model_full_data)$adj.r.squared
+
+cat(" DATA  MODEL ")
+cat("MAE:   ", mae_data,  "\n")
+cat("MSE:   ", mse_data,  "\n")
+cat("RMSE:  ", rmse_data, "\n")
+cat("R²:    ", r2_data,   "\n")
+cat("Adj R²:", adjr2_data,"\n")
+
+```
+
+
+```{r}
+
+#  DIAGNOSTYKA WPŁYWU + WYKRESY 
+
+plot_diagnostics <- function(mod, label) {
+
+
+  res       <- residuals(mod)
+  fit       <- fitted(mod)
+  stdres    <- rstandard(mod)
+  sqrt_std  <- sqrt(abs(stdres))
+  cooks     <- cooks.distance(mod)
+  hatv      <- hatvalues(mod)
+
+  df <- data.frame(
+    fit = fit,
+    res = res,
+    stdres = stdres,
+    sqrt_std = sqrt_std,
+    cooks = cooks,
+    hat = hatv,
+    obs = seq_along(res)
+  )
+
+  # 1) Residuals vs Fitted
+  p1 <- ggplot(df, aes(x = fit, y = res)) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(method = "loess", se = FALSE, color = "red") +
+    labs(title = paste(label, "- Residuals vs Fitted"),
+         x = "Fitted", y = "Residuals") +
+    theme_minimal()
+
+  # 2) Normal Q-Q
+  p2 <- ggplot(df, aes(sample = stdres)) +
+    stat_qq() + stat_qq_line() +
+    labs(title = paste(label, "- Normal Q-Q")) +
+    theme_minimal()
+
+  # 3) Scale-Location
+  p3 <- ggplot(df, aes(x = fit, y = sqrt_std)) +
+    geom_point(alpha = 0.5) +
+    geom_smooth(method = "loess", se = FALSE, color = "red") +
+    labs(title = paste(label, "- Scale-Location"),
+         x = "Fitted", y = "Sqrt(|Standardized residuals|)") +
+    theme_minimal()
+
+  # 4) Histogram of residuals
+  p4 <- ggplot(df, aes(x = res)) +
+    geom_histogram(bins = 30, fill = "grey70") +
+    labs(title = paste(label, "- Residuals histogram"),
+         x = "Residuals") +
+    theme_minimal()
+
+  # 5) Cook’s Distance
+  p5 <- ggplot(df, aes(x = obs, y = cooks)) +
+    geom_bar(stat = "identity") +
+    labs(title = paste(label, "- Cook's Distance"),
+         x = "Observation", y = "Cook's d") +
+    theme_minimal()
+
+  # 6) Leverage vs Standardized residuals
+  p6 <- ggplot(df, aes(x = hat, y = stdres)) +
+    geom_point(alpha = 0.6) +
+    geom_smooth(method = "loess", se = FALSE, color = "red") +
+    labs(title = paste(label, "- Leverage vs Std Residuals"),
+         x = "Leverage", y = "Std residuals") +
+    theme_minimal()
+
+  
+  grid.arrange(p1, p2, p3, p4, ncol = 2)
+
+  
+  grid.arrange(p5, p6, ncol = 2)
+
+  #
+  df %>% arrange(desc(cooks)) %>% slice_head(n = 10)
+}
+
+```
+
+
+```{r}
+diag_it_full <- plot_diagnostics(model_full_it, "IT – FULL MODEL")
+diag_it_full
+
+```
+
+
+```{r}
+diag_data_full <- plot_diagnostics(model_full_data, "DATA – FULL MODEL")
+diag_data_full
+
+```
+
+
+```{r}
+plot(hatvalues(model_full_it), type="h", main="IT – Hatvalues")
+abline(h = 2 * mean(hatvalues(model_full_it)), col="red")
+
+plot(hatvalues(model_full_data), type="h", main="DATA – Hatvalues")
+abline(h = 2 * mean(hatvalues(model_full_data)), col="red")
+
+```
+
+
+```{r}
+plot(cooks.distance(model_full_it), type="h", main="IT – Cook's Distance")
+abline(h = 4/(nrow(it_clean) - length(model_full_it$coefficients)), col="red")
+
+plot(cooks.distance(model_full_data), type="h", main="DATA – Cook's Distance")
+abline(h = 4/(nrow(data_clean) - length(model_full_data$coefficients)), col="red")
+
+```
+
+
+```{r}
+ols_plot_resid_lev(model_full_it)
+ols_plot_resid_lev(model_full_data)
+
+ols_plot_dffits(model_full_it)
+ols_plot_dffits(model_full_data)
+
+ols_plot_dfbetas(model_full_it)
+ols_plot_dfbetas(model_full_data)
+
+```
+
+
+```{r}
+par(mfrow=c(2,2))
+plot(model_full_it)
+par(mfrow=c(1,1))
+
+par(mfrow=c(2,2))
+plot(model_full_data)
+par(mfrow=c(1,1))
+
+```
+
+```{r}
+
+# DFFITS, DFBETAS i COVRATIO
+
+
+influence_analysis <- function(model, data, label) {
+
+  cat(label)
+
+  
+  p <- length(model$coefficients) - 1
+  n <- nrow(data)
+
+  
+  dff  <- dffits(model)
+  db   <- dfbetas(model)
+  cv   <- covratio(model)
+
+  # PROGI 
+  
+  dff_limit <- 2 * sqrt(p / n)
+
+  
+  cv_low  <- 1 - 3 * (p / n)
+  cv_high <- 1 + 3 * (p / n)
+
+  
+  cat("Próg DFFITS =", dff_limit, "\n")
+  cat("COVRATIO progi: <", cv_low, " lub >", cv_high, "\n")
+
+  # OBSERWACJE do usunięcia
+
+  dff_outliers <- which(abs(dff) > dff_limit)
+  cv_outliers  <- which(cv < cv_low | cv > cv_high)
+
+  
+  print(dff_outliers)
+  print(cv_outliers)
+  print(head(which(apply(abs(db), 1, max) > 1), 20))
+
+  
+  list(
+    dffits_outliers = dff_outliers,
+    covratio_outliers = cv_outliers,
+    dfbetas_outliers = which(apply(abs(db), 1, max) > 1)
+  )
+}
+
+```
+
+```{r}
+influence_it <- influence_analysis(model_full_it, it_clean, "MODEL IT")
+
+```
+
+```{r}
+influence_data <- influence_analysis(model_full_data, data_clean, "MODEL DATA")
+
+```
+
+```{r}
+
+
+coeftest(model_full_it, vcov = vcovHC(model_full_it, type = "HC3"))
+coeftest(model_full_data, vcov = vcovHC(model_full_data, type = "HC3"))
+
+
+```
+

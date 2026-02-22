@@ -1,0 +1,763 @@
+---
+title: "Część dwa "
+author: "Jan Miklaszewski"
+date: "2025-11-16"
+output: pdf_document
+---
+
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+```{r}
+
+library(tidyverse)
+library(tidytext)
+library(lubridate)
+library(wordcloud2)
+library(ggplot2)
+library(topicmodels)
+library(textstem)
+library(glmnet)
+library(Matrix)
+library(caret)
+library(corrplot)
+library(broom)
+library(dplyr)
+library(ggplot2)
+library(stringr)
+library(readr)
+library(tm)
+library(wordcloud2)
+library(tidytext)
+library(tidyr)
+library(textdata)
+library(SnowballC)
+library(reshape2)
+library(corrplot)
+library(quanteda)
+library(quanteda.textstats)
+library(ggpubr)
+library(lubridate)
+
+```
+
+```{r}
+
+it_raw   <- read_csv("reviews_IT_final.csv",   show_col_types = FALSE)
+data_raw <- read_csv("reviews_DATA_final.csv", show_col_types = FALSE)
+
+cat("Rozmiary zbiorów:\n")
+cat("IT   =", nrow(it_raw), "\n")
+cat("DATA =", nrow(data_raw), "\n\n")
+
+# 1) Definition 
+
+
+rating_cols <- c(
+  "rating",
+  "Culture...Values",
+  "Diversity...Inclusion",
+  "Career.Opportunities",
+  "Compensation.and.Benefits",
+  "Senior.Management",
+  "Work.Life.Balance"
+)
+
+valid_vals <- c("1","2","3","4","5","1.0","2.0","3.0","4.0","5.0")
+
+
+# 3) Further Diagnostic
+
+
+# percent of invalid observation
+
+percent_invalid <- function(df) {
+  df %>%
+    select(all_of(rating_cols)) %>%
+    summarise(across(everything(),
+                     ~ mean(!( . %in% valid_vals ), na.rm = TRUE) * 100 )) %>%
+    pivot_longer(everything(),
+                 names_to="column",
+                 values_to="invalid_percent")
+}
+
+missing_report <- function(df) {
+  df %>%
+    select(all_of(rating_cols)) %>%
+    summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+    pivot_longer(everything(),
+                 names_to="column",
+                 values_to="missing_percent")
+}
+
+
+
+cat(" RAPORT BŁĘDNYCH WARTOŚCI – IT ")
+print(percent_invalid(it_raw))
+
+cat("\RAPORT BŁĘDNYCH WARTOŚCI – DATA")
+print(percent_invalid(data_raw))
+
+cat("RAPORT BRAKÓW PRZED CZYSZCZENIEM – IT ")
+print(missing_report(it_raw))
+
+cat("RAPORT BRAKÓW PRZED CZYSZCZENIEM – DATA ")
+print(missing_report(data_raw))
+
+
+
+# Final cleaning and conversion 
+
+
+clean_ratings <- function(df) {
+  df %>%
+    mutate(
+      across(
+        c(Career.Opportunities,
+          Compensation.and.Benefits,
+          Senior.Management,
+          Work.Life.Balance),
+        ~ suppressWarnings(as.numeric(.x))
+      )
+    )
+}
+
+it_clean  <- clean_ratings(it_raw)
+data_clean <- clean_ratings(data_raw)
+
+
+cols_to_clean <- c("Career.Opportunities",
+                   "Compensation.and.Benefits",
+                   "Senior.Management",
+                   "Work.Life.Balance" ,"Culture...Values" ,"Diversity...Inclusion" )
+
+it_clean <- it_clean %>%
+  filter(if_all(all_of(cols_to_clean), ~ .x %in% 1:5))
+
+data_clean <- data_clean %>%
+  filter(if_all(all_of(cols_to_clean), ~ .x %in% 1:5))
+
+
+
+
+
+cat(" RAPORT BRAKÓW PO CZYSZCZENIU – IT ")
+print(missing_report(it_clean))
+
+cat("RAPORT BRAKÓW PO CZYSZCZENIU – DATA ")
+print(missing_report(data_clean))
+
+
+```
+
+
+
+
+
+
+```{r}
+
+write_csv(it_clean, "IT_clean.csv")
+write_csv(data_clean, "DATA_clean.csv")
+
+cat("Zapisano:\n")
+cat(" - IT_clean.csv\n")
+cat(" - DATA_clean.csv\n")
+
+```
+
+```{r}
+
+
+# 3) Sample for analys
+
+set.seed(123)
+
+sample_size <- min(nrow(data_clean), nrow(it_clean))
+
+it <- it_clean |> slice_sample(n = sample_size)
+data <- data_clean |> slice_sample(n = sample_size)
+
+
+cat("\nPo sampling:\n")
+cat("IT   =", nrow(it), "\n")
+cat("DATA =", nrow(data), "\n")
+```
+
+
+
+```{r}
+
+# 4) last cleaning to be more secure 
+
+clean_text <- function(x) {
+  x |>
+    str_to_lower() |>
+    str_replace_all("[^a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ ]", " ") |>
+    str_squish()
+}
+
+it <- it %>% mutate(across(c(title, pros, cons), clean_text))
+data <- data %>% mutate(across(c(title, pros, cons), clean_text))
+#it<-na.omit(it_clean)
+#data <- na.omit(data_clean)
+
+```
+```{r}
+
+# 5) function 
+
+
+top_words <- function(df, column, n = 30) {
+  df %>%
+    select({{column}}) %>%
+    unnest_tokens(word, {{column}}) %>%
+    anti_join(stop_words, by = "word") %>%
+    count(word, sort = TRUE) %>%
+    slice_head(n = n)
+}
+
+wc_limit <- function(df, column) {
+  
+  custom_stop <- c(
+    
+    # ogólniki z recenzji do skasowania
+    "company", "job", "work", "working", "employee", "employees",
+    "team", "teams", "role", "people", "manager", "management",
+     "lot", "things", "thing",
+    "time", "year", "years", "day", "days", "many",
+    "get", "got", "also", "one", "two", "make", "made"
+  )
+  
+  df %>% 
+    select({{column}}) %>%
+    unnest_tokens(word, {{column}}) %>%
+    
+    # usuń standardowe stopwords
+    anti_join(stop_words, by = "word") %>%
+    
+    # usuń customowe stopwords
+    filter(!word %in% custom_stop) %>%
+    
+    # usuń słowa krótsze niż 3 litery
+    filter(str_detect(word, "^[a-ząćęłńóśźż]{3,}$")) %>%
+    
+    
+    count(word, sort = TRUE) %>%
+    
+  
+    slice_max(order_by = n, n = 3000)
+
+}
+
+af <- get_sentiments("afinn")
+
+sentiment_summary <- function(df, column) {
+  df %>%
+    select({{column}}) %>%
+    unnest_tokens(word, {{column}}) %>%
+    inner_join(af, by = "word") %>%
+    summarise(
+      mean_sentiment = mean(value),
+      median_sentiment = median(value),
+      sd_sentiment = sd(value),
+      n_words = n()
+    )
+}
+
+plot_sent <- function(df, column, title) {
+  df %>% 
+    select({{column}}) %>%
+    unnest_tokens(word, {{column}}) %>%
+    inner_join(af, by = "word") %>%
+    ggplot(aes(value)) +
+    geom_histogram(bins = 50, fill = "lightblue") +
+    ggtitle(title)
+}
+
+bigrams <- function(df, column, n = 30) {
+  df %>%
+    select({{column}}) %>%
+    unnest_tokens(bigram, {{column}}, token = "ngrams", n = 2) %>%
+    separate(bigram, c("word1","word2"), sep = " ") %>%
+    filter(!word1 %in% stop_words$word,
+           !word2 %in% stop_words$word) %>%
+    count(word1, word2, sort = TRUE) %>%
+    unite(bigram, word1, word2, sep = " ") %>%
+    slice_head(n = n)
+}
+
+trigrams <- function(df, column, n = 30) {
+  df %>%
+    select({{column}}) %>%
+    unnest_tokens(trigram, {{column}}, token = "ngrams", n = 3) %>%
+    count(trigram, sort = TRUE) %>%
+    slice_head(n = n)
+}
+
+```
+
+```{r}
+
+# 6) Exploration top words from it and data
+
+top_it_pros  <- top_words(it, pros, 40)
+top_it_cons  <- top_words(it, cons, 40)
+top_data_pros <- top_words(data, pros, 40)
+top_data_cons <- top_words(data, cons, 40)
+
+top_it_pros
+top_it_cons
+top_data_pros
+top_data_cons
+
+```
+
+```{r}
+wordcloud2(wc_limit(it, pros))
+wordcloud2(wc_limit(it, cons))
+wordcloud2(wc_limit(data, pros))
+wordcloud2(wc_limit(data, cons))
+
+```
+
+
+```{r}
+#Sentiment plots
+
+sent_it_pros  <- sentiment_summary(it, pros)
+sent_it_cons  <- sentiment_summary(it, cons)
+sent_data_pros <- sentiment_summary(data, pros)
+sent_data_cons <- sentiment_summary(data, cons)
+
+sent_it_pros
+sent_it_cons
+sent_data_pros
+sent_data_cons
+
+plot_sent(it, pros, "IT – pros sentiment")
+plot_sent(it, cons, "IT – cons sentiment")
+plot_sent(data, pros, "DATA – pros sentiment")
+plot_sent(data, cons, "DATA – cons sentiment")
+
+```
+
+
+
+
+
+
+
+
+
+
+```{r}
+
+# function for AFINN
+
+
+
+text_to_numeric <- function(df, column_name) {
+  df %>%
+    mutate(id = row_number(),
+           text = as.character({{column_name}}),
+           text = ifelse(is.na(text), "", text)) %>%
+    
+    unnest_tokens(word, text, drop = FALSE) %>%
+    
+    # join z AFINN (NULL is possible)
+    left_join(af, by = "word") %>%
+    
+    mutate(value = ifelse(is.na(value), 0, value)) %>%
+    
+    group_by(id) %>%
+    summarise(score = sum(value), .groups = "drop")
+}
+
+
+# 1) PROS
+
+
+num_it_pros <- text_to_numeric(it, pros)
+num_data_pros <- text_to_numeric(data, pros)
+
+
+# 2) CONS
+
+
+num_it_cons <- text_to_numeric(it, cons)
+num_data_cons <- text_to_numeric(data, cons)
+
+
+
+it <- it %>%
+  mutate(id = row_number()) %>%
+  left_join(num_it_pros,  by = "id") %>% rename(numeric_pros = score) %>%
+  left_join(num_it_cons,  by = "id") %>% rename(numeric_cons = score)
+
+data <- data %>%
+  mutate(id = row_number()) %>%
+  left_join(num_data_pros,  by = "id") %>% rename(numeric_pros = score) %>%
+  left_join(num_data_cons,  by = "id") %>% rename(numeric_cons = score)
+
+
+```
+
+```{r}
+#scaling to enforce easier intepretation
+scale_to_1_5 <- function(x) {
+  if(all(is.na(x))) return(x)
+  min_x <- min(x, na.rm = TRUE)
+  max_x <- max(x, na.rm = TRUE)
+  scaled <- 1 + (x - min_x) * (5 - 1) / (max_x - min_x)
+  round(scaled)   
+}
+
+it <- it %>%
+  mutate(
+    numeric_pros = scale_to_1_5(numeric_pros),
+    numeric_cons = scale_to_1_5(numeric_cons)
+  )
+data<- data %>%
+  mutate(
+    numeric_pros = scale_to_1_5(numeric_pros),
+    numeric_cons = scale_to_1_5(numeric_cons)
+  )
+
+```
+
+```{r}
+head(data)
+```
+
+```{r}
+
+
+# CORELATIONS
+
+corr_vars <- c(
+"rating", "Culture...Values", "Diversity...Inclusion",
+"Career.Opportunities", "Compensation.and.Benefits",
+"Senior.Management", "Work.Life.Balance","numeric_pros","numeric_cons"
+)
+
+compute_corr <- function(df, name) {
+
+  df2 <- df %>%
+    dplyr::ungroup() %>%                 
+    dplyr::select(any_of(corr_vars)) %>% 
+    dplyr::mutate(across(everything(), as.numeric))
+
+  corr <- cor(df2, use = "pairwise.complete.obs", method = "pearson")
+
+  corrplot(corr, method = "color", type = "upper",
+           tl.col = "black", addCoef.col = "black")
+
+  corr
+}
+
+
+corr_IT <- compute_corr(it, "IT")
+corr_DATA <- compute_corr(data, "DATA")
+
+
+```
+
+
+```{r}
+
+# 14) Most representative companies in datasets
+
+
+extract_company <- function(url) {
+  if (is.na(url)) return(NA)
+  
+  
+  m <- str_match(url, "Reviews/([A-Za-z0-9\\-]+)-Reviews-E")
+  
+  if (is.na(m[1,2])) return(NA)
+  
+  str_replace_all(m[1,2], "-", " ")
+}
+
+it$company   <- sapply(it$firm_link, extract_company)
+data$company <- sapply(data$firm_link, extract_company)
+
+head(sort(table(it$company), decreasing = TRUE), 20)
+head(sort(table(data$company), decreasing = TRUE), 20)
+
+```
+```{r}
+#LDA
+
+
+prepare_for_lda <- function(df, column) {
+df %>%
+mutate(doc_id = row_number()) %>%
+select(doc_id, {{column}}) %>%
+filter(!is.na({{column}}) & {{column}} != "") %>%
+unnest_tokens(word, {{column}}) %>%
+anti_join(stop_words) %>%
+mutate(word = lemmatize_words(word)) %>%
+filter(str_detect(word, "^[a-ząćęłńóśźż]+$")) %>%
+count(doc_id, word) %>%
+cast_dtm(doc_id, word, n)
+}
+
+dtm_it <- prepare_for_lda(it, pros)
+dtm_data <- prepare_for_lda(data, pros)
+
+lda_it <- LDA(dtm_it, k = 6)
+lda_data <- LDA(dtm_data, k = 6)
+
+top_terms_it <- tidy(lda_it, "beta") %>% group_by(topic) %>% slice_max(beta, n = 10)
+top_terms_data <- tidy(lda_data, "beta") %>% group_by(topic) %>% slice_max(beta, n = 10)
+
+top_terms_it
+top_terms_data
+
+
+```
+
+
+
+
+
+```{r}
+
+# DATA PARSING
+
+
+
+
+#parsing  dates to not overwrite orginal column 
+it <- it%>% mutate(date_parsed = lubridate::mdy(date))
+data <- data%>% mutate(date_parsed = lubridate::mdy(date))
+
+# monthly agregation
+it <- it %>% mutate(month = floor_date(date_parsed, unit = "month"))
+data <- data %>% mutate(month = floor_date(date_parsed, unit = "month"))
+```
+```{r}
+
+# B) PLOT 1 —  number of opinion in time (monthly) 
+
+
+count_it <- it %>% count(month) %>% mutate(group = "IT")
+count_data <- data%>% count(month) %>% mutate(group = "DATA")
+
+count_all <- bind_rows(count_it, count_data)
+
+ggplot(count_all, aes(x = month, y = n, color = group)) +
+  geom_line(size = 1) +
+  geom_point(size = 0.6) +
+  labs(title = "Liczba opinii (miesięcznie): IT vs DATA",
+       x = "Miesiąc",
+       y = "Liczba opinii") +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "3 months") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+
+```
+
+```{r}
+
+# C) PLOT 2 — average ratig in time (over all)
+
+it <- it %>% mutate(rating_num = as.numeric(rating))
+data<- data%>% mutate(rating_num = as.numeric(rating))
+
+mean_it <- it %>%
+  group_by(month) %>%
+  summarise(mean_rating = mean(rating_num, na.rm = TRUE)) %>%
+  mutate(group = "IT")
+
+mean_data <- data %>%
+  group_by(month) %>%
+  summarise(mean_rating = mean(rating_num, na.rm = TRUE)) %>%
+  mutate(group = "DATA")
+
+mean_all <- bind_rows(mean_it, mean_data)
+
+ggplot(mean_all, aes(x = month, y = mean_rating, color = group)) +
+  geom_line(size = 1) +
+  geom_point(size = 0.6) +
+  labs(title = "Średni rating (miesięcznie): IT vs DATA",
+       x = "Miesiąc",
+       y = "Średnia ocena") +
+  scale_x_date(date_labels = "%Y-%m", date_breaks = "3 months") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+```{r}
+
+# D) PLOT 3 —  distrybution of' status '(Current/Former) and tenure (text buckets)
+
+
+
+
+extract_status_simple <- function(x) {
+  case_when(
+    str_detect(x, regex("current", ignore_case = TRUE)) ~ "Current",
+    str_detect(x, regex("former",  ignore_case = TRUE)) ~ "Former",
+    TRUE ~ "Other"
+  )
+}
+
+extract_tenure_simple <- function(x) {
+  
+  t <- str_extract(x, regex("(less than [0-9]+ year[s]?|more than [0-9]+ year[s]?|less than 1 year|more than 1 year)", ignore_case = TRUE))
+  t[is.na(t)] <- "unknown"
+  
+  t <- str_replace_all(t, regex("years", ignore_case = TRUE), "years")
+  t
+}
+
+it_status <- it %>%
+  mutate(emp_status = extract_status_simple(status),
+         emp_tenure = extract_tenure_simple(status)) %>%
+  mutate(group = "IT")
+
+data_status <- data%>%
+  mutate(emp_status = extract_status_simple(status),
+         emp_tenure = extract_tenure_simple(status)) %>%
+  mutate(group = "DATA")
+
+status_all <- bind_rows(it_status, data_status)
+
+# ograniczamy liczbę unikalnych emp_tenure do "top" bucketów dla czytelności
+status_all <- status_all %>%
+  mutate(emp_tenure = ifelse(emp_tenure == "" | is.na(emp_tenure), "unknown", emp_tenure),
+         emp_tenure = factor(emp_tenure))
+
+
+ggplot(status_all, aes(x = emp_tenure, fill = emp_status)) +
+  geom_bar(position = "dodge") +
+  facet_wrap(~ group) +
+  labs(title = "Rozkład statusu (Current/Former) i stażu (tekstowe buckety)",
+       x = "Staż (tekstowy bucket)",
+       y = "Liczba opinii",
+       fill = "Status") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+```
+```{r}
+
+# SENTIMENT: Rating ~ Staż (tekstowy bucket) + Status
+
+
+
+
+extract_status_simple <- function(x) {
+  case_when(
+    str_detect(x, regex("current", ignore_case = TRUE)) ~ "Current",
+    str_detect(x, regex("former",  ignore_case = TRUE)) ~ "Former",
+    TRUE ~ "Other"
+  )
+}
+
+extract_tenure_bucket <- function(x) {
+  
+  raw <- str_extract(
+    x,
+    regex("less than [0-9]+ year[s]?|more than [0-9]+ year[s]?", ignore_case = TRUE)
+  )
+  
+  raw <- tolower(raw)
+  raw[is.na(raw)] <- "unknown"
+  
+  bucket <- case_when(
+    str_detect(raw, "less than 1") ~ "less than 1 year",
+    str_detect(raw, "more than 1") & !str_detect(raw, "more than [3-9]") ~ "more than 1 year",
+    str_detect(raw, "more than 3") ~ "more than 3 years",
+    str_detect(raw, "more than 5") ~ "more than 5 years",
+    str_detect(raw, "more than 8") ~ "more than 8 years",
+    str_detect(raw, "more than 10") ~ "more than 10 years",
+    TRUE ~ "unknown"
+  )
+  
+  factor(bucket, levels = c(
+    "less than 1 year",
+    "more than 1 year",
+    "more than 3 years",
+    "more than 5 years",
+    "more than 8 years",
+    "more than 10 years",
+    "unknown"
+  ))
+}
+
+
+
+#
+detect_rating_col <- function(df) {
+  num_cols <- names(df)[sapply(df, is.numeric)]
+  candidates <- num_cols[sapply(df[num_cols], function(x) length(unique(x)) > 3)]
+  if (length(candidates) == 0) stop("brak kolumny")
+  candidates[1]
+}
+
+rating_col_it   <- detect_rating_col(it)
+rating_col_data <- detect_rating_col(data)
+
+
+
+prepare_sentiment <- function(df, label, rating_col) {
+  df %>%
+    mutate(
+      emp_status = extract_status_simple(status),
+      
+      #
+      emp_tenure = extract_tenure_bucket(status),
+
+      rating = .data[[rating_col]]
+    ) %>%
+    filter(!is.na(rating)) %>%
+    group_by(emp_tenure, emp_status) %>%
+    summarise(
+      mean_rating = round(mean(rating), 3),
+      n = n(),
+      .groups = "drop"
+    ) %>%
+    mutate(dataset = label)
+}
+
+
+sent_it   <- prepare_sentiment(it,   "IT",   rating_col_it)
+sent_data <- prepare_sentiment(data, "DATA", rating_col_data)
+
+sentiment_df <- bind_rows(sent_it, sent_data)
+
+
+# WYKRES SENTYMENTU 
+ggplot(sentiment_df,
+       aes(x = emp_tenure, y = mean_rating, fill = emp_status)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ dataset) +
+  labs(
+    title = "Średni rating wzglęem gługości stażu pracy",
+    x = "Długosć stażu pracy",
+    y = "Średni rating"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+
+```
+```{r}
+table(str_extract(tolower(it$status),
+                  "(less than [0-9]+ year|more than [0-9]+ year|less than 1 year|more than 1 year)"))
+
+```
+```{r}
+table(str_extract(tolower(data$status),
+                  "(less than [0-9]+ year|more than [0-9]+ year|less than 1 year|more than 1 year)"))
+
+```
+
