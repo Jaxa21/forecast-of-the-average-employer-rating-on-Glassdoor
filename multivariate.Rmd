@@ -1,0 +1,135 @@
+---
+title: "Part 4 – Multivariate analysis, SEM and mixed models"
+author: "Jan Miklaszewski"
+date: "2025-12-06"
+output: html_document
+---
+
+Input: `data/IT_clean.csv` and `data/DATA_clean.csv` from Part 2. Unlike Part 3, this part
+uses **all** cleaned reviews (IT: 310,360, DATA: 47,952), not the equal-size samples.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(factoextra)  # PCA plots
+library(psych)       # factor analysis
+library(lavaan)      # SEM
+library(lme4)        # mixed models
+
+vars <- c("rating", "Career.Opportunities", "Compensation.and.Benefits", "Senior.Management",
+          "Work.Life.Balance", "Culture...Values", "Diversity...Inclusion")
+
+reviews <- bind_rows(read_csv("data/DATA_clean.csv", show_col_types = FALSE),
+                     read_csv("data/IT_clean.csv",   show_col_types = FALSE)) |>
+  select(category, firm_link, all_of(vars)) |>
+  na.omit()
+ratings <- select(reviews, all_of(vars))
+```
+
+## Correlations and Hotelling's T²
+
+```{r hotelling}
+round(cor(ratings), 2)
+
+# Hotelling's T² for two groups, computed as a one-way MANOVA
+# H0: IT and DATA have equal mean rating vectors
+summary(manova(as.matrix(ratings) ~ reviews$category), test = "Hotelling-Lawley")
+```
+
+With this many observations the test rejects H0 for any tiny difference, so it is not
+informative about practically relevant differences.
+
+## Principal component analysis
+
+```{r pca}
+pca <- prcomp(ratings, scale. = TRUE)
+fviz_eig(pca, addlabels = TRUE, ylim = c(0, 70))
+fviz_pca_biplot(pca, geom.ind = "point", col.ind = factor(reviews$category),
+                addEllipses = TRUE, label = "var", repel = TRUE, legend.title = "Group")
+```
+
+## Factor analysis
+
+```{r factor-analysis}
+fa.parallel(ratings, fa = "fa", fm = "ml", main = "Parallel analysis")
+
+# Two factors, five estimation methods: loadings and fit
+for (method in c("ml", "pa", "minres", "gls", "wls")) {
+  f <- fa(ratings, nfactors = 2, rotate = "promax", fm = method)
+  cat("\n---", method, "--- RMSEA:", round(f$RMSEA[1], 3), " TLI:", round(f$TLI, 3), "\n")
+  print(f$loadings, cutoff = 0.3)
+}
+```
+
+## Canonical correlation: pay & career vs culture & management
+
+```{r cca}
+cca <- cancor(as.matrix(select(ratings, Career.Opportunities, Compensation.and.Benefits)),
+              as.matrix(select(ratings, Senior.Management, Work.Life.Balance,
+                               Culture...Values, Diversity...Inclusion)))
+cca$cor
+cca$xcoef
+cca$ycoef
+```
+
+## Structural equation models
+
+```{r sem}
+sem_model <- '
+  PayCareer =~ Career.Opportunities + Compensation.and.Benefits
+  Culture   =~ Work.Life.Balance + Diversity...Inclusion + Culture...Values + Senior.Management
+  rating ~ PayCareer + Culture
+'
+groups <- split(ratings, reviews$category)
+
+fits <- map(c(list(All = ratings), groups), ~ sem(sem_model, data = .x))
+map(fits, summary, fit.measures = TRUE, standardized = TRUE, rsquare = TRUE)
+```
+
+### Out-of-sample check (80/20 split)
+
+```{r sem-validation}
+map_dbl(groups, function(d) {
+  set.seed(123)
+  idx  <- sample(seq_len(nrow(d)), 0.8 * nrow(d))
+  fit  <- sem(sem_model, data = d[idx, ])
+  pred <- lavPredict(fit, newdata = d[-idx, ], type = "ov")
+  cor(pred[, "rating"], d$rating[-idx])
+})
+```
+
+## Mixed models with a random company effect
+
+```{r mixed-models}
+lmm_formula <- rating ~ Career.Opportunities + Compensation.and.Benefits + Work.Life.Balance +
+  Diversity...Inclusion + Culture...Values + Senior.Management + (1 | firm_link)
+
+company_name <- function(link) {
+  str_squish(str_replace_all(str_match(link, "Reviews/(.+?)-Reviews-E")[, 2], "[^A-Za-z0-9]+", " "))
+}
+
+company_ranking <- function(d, nsim = 500, top = 10) {
+  model <- lmer(lmm_formula, data = d)
+
+  # Parametric bootstrap of company-level mean predictions
+  set.seed(123)
+  boot <- bootMer(model, function(fit) tapply(predict(fit, re.form = NULL), d$firm_link, mean),
+                  nsim = nsim, use.u = TRUE, type = "parametric")
+  ci <- apply(boot$t, 2, quantile, probs = c(0.025, 0.975))
+
+  d |>
+    mutate(pred = predict(model, re.form = NULL)) |>
+    group_by(firm_link) |>
+    summarise(rating_pred = mean(pred), rating_obs = mean(rating), n_reviews = n()) |>
+    mutate(lwr = ci[1, firm_link], upr = ci[2, firm_link],
+           diff = rating_pred - rating_obs,
+           company = company_name(firm_link)) |>
+    filter(n_reviews >= 20) |>
+    arrange(desc(rating_pred)) |>
+    distinct(company, .keep_all = TRUE) |>   # some companies have several profile links
+    slice_head(n = top) |>
+    select(company, rating_pred, rating_obs, lwr, upr, diff, n_reviews)
+}
+
+company_ranking(filter(reviews, category == "IT"))
+company_ranking(filter(reviews, category == "DATA"))
+```
