@@ -1,0 +1,93 @@
+---
+title: "Part 1 – Classifying job titles into IT and DATA"
+author: "Jan Miklaszewski"
+date: "2025-11-13"
+output: html_document
+---
+
+Input: `data/all_reviews.csv` from the Kaggle dataset *glassdoor-job-reviews-2*.
+Output: `data/reviews_IT.csv` and `data/reviews_DATA.csv`.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+
+# read.csv (not read_csv) on purpose: it turns "Culture & Values" into
+# "Culture...Values", the column names used in the rest of the project.
+reviews <- read.csv("data/all_reviews.csv") |>
+  mutate(job_clean = str_squish(str_replace_all(tolower(na_if(str_trim(job), "")),
+                                                "[[:punct:]]", " ")))
+```
+
+## Dictionaries
+
+```{r dictionaries}
+it_terms <- c(
+  "software engineer", "software developer", "systems engineer",
+  "solutions architect", "architect",
+  "network engineer", "system administrator", "systems administrator",
+  "devops engineer", "devops", "test engineer", "qa engineer", "quality engineer",
+  "web developer", "front end developer", "frontend developer",
+  "backend developer", "full stack", "mobile developer",
+  "android developer", "ios developer", "programmer", "developer",
+  "tech lead", "technical lead", "it analyst", "it manager", "it support",
+  "technical support", "applications developer", "software test engineer",
+  "assistant systems engineer", "engineering manager", "principal software engineer",
+  "associate software engineer", "programmer analyst", "technology analyst",
+  "systems admin", "system admin", "sysadmin", "network admin",
+  "software development engineer"
+)
+
+data_terms <- c(
+  "data analyst", "data scientist", "data engineer", "senior data",
+  "ml engineer", "machine learning", "artificial intelligence",
+  "research assistant", "researcher", "research scientist",
+  "graduate research assistant", "postdoctoral researcher",
+  "postdoctoral fellow", "phd student", "postdoc", "statistical", "statistician",
+  "business intelligence", "bi analyst", "analytics engineer",
+  "quantitative", "quant", "data model", "analytics"
+)
+
+data_exclude <- c(
+  "business analyst", "financial analyst", "senior financial analyst",
+  "operations analyst", "risk analyst", "credit analyst",
+  "marketing analyst", "investment banking analyst",
+  "pricing analyst", "compliance analyst", "fraud analyst",
+  "\\banalyst\\b$"
+)
+
+# Longest terms first so a short term cannot mask a more specific one
+make_pattern <- function(terms) {
+  paste0("\\b(", paste(terms[order(nchar(terms), decreasing = TRUE)], collapse = "|"), ")")
+}
+```
+
+## Classification
+
+```{r classify}
+matches <- function(pattern) {
+  !is.na(reviews$job_clean) & str_detect(reviews$job_clean, regex(pattern, ignore_case = TRUE))
+}
+
+classified <- reviews |>
+  mutate(
+    is_it            = matches(make_pattern(it_terms)),
+    is_data_raw      = matches(make_pattern(data_terms)),
+    is_data_excluded = matches(paste0("(", paste(data_exclude, collapse = "|"), ")")),
+    is_data          = is_data_raw & !is_data_excluded,
+    category         = case_when(is_data ~ "DATA", is_it ~ "IT", TRUE ~ "OTHER")
+  ) |>
+  filter(!(is_it & is_data))   # ambiguous titles are dropped
+
+count(classified, category)
+
+# Quality check: most frequent unmatched titles (candidates for the dictionaries)
+classified |>
+  filter(category == "OTHER", !is.na(job_clean)) |>
+  count(job_clean, sort = TRUE) |>
+  slice_head(n = 50)
+```
+
+```{r export}
+write_csv(filter(classified, category == "IT"),   "data/reviews_IT.csv")
+write_csv(filter(classified, category == "DATA"), "data/reviews_DATA.csv")
+```

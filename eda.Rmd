@@ -1,0 +1,200 @@
+---
+title: "Part 2 – Data cleaning and exploratory analysis"
+author: "Jan Miklaszewski"
+date: "2025-11-16"
+output: html_document
+---
+
+Input: output of Part 1. Output: `data/IT_clean.csv`, `data/DATA_clean.csv`, plus the
+exploratory results used in the report.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(tidytext)
+library(topicmodels)
+library(textstem)
+library(corrplot)
+
+it_raw   <- read_csv("data/reviews_IT.csv",   show_col_types = FALSE)
+data_raw <- read_csv("data/reviews_DATA.csv", show_col_types = FALSE)
+
+sub_ratings <- c("Culture...Values", "Diversity...Inclusion", "Career.Opportunities",
+                 "Compensation.and.Benefits", "Senior.Management", "Work.Life.Balance")
+rating_cols <- c("rating", sub_ratings)
+valid_vals  <- c(1:5, paste0(1:5, ".0"))
+```
+
+## Rating quality and cleaning
+
+```{r cleaning}
+quality_report <- function(df) {
+  df |>
+    summarise(across(all_of(rating_cols), list(
+      invalid_pct = ~ mean(!.x %in% valid_vals) * 100,
+      missing_pct = ~ mean(is.na(.x)) * 100))) |>
+    pivot_longer(everything())
+}
+quality_report(it_raw)
+quality_report(data_raw)
+
+# Non-numeric entries become NA; rows with any sub-rating outside 1-5 are dropped
+clean_ratings <- function(df) {
+  df |>
+    mutate(across(all_of(sub_ratings), ~ suppressWarnings(as.numeric(.x)))) |>
+    filter(if_all(all_of(sub_ratings), ~ .x %in% 1:5))
+}
+it_clean   <- clean_ratings(it_raw)
+data_clean <- clean_ratings(data_raw)
+
+write_csv(it_clean,   "data/IT_clean.csv")
+write_csv(data_clean, "data/DATA_clean.csv")
+```
+
+## Equal-size samples
+
+IT is much larger than DATA, so IT is randomly downsampled to the size of DATA.
+Part 3 repeats this step with the same seed and gets the same rows.
+
+```{r sample}
+set.seed(123)
+n  <- min(nrow(it_clean), nrow(data_clean))
+it   <- slice_sample(it_clean,   n = n)
+data <- slice_sample(data_clean, n = n)
+
+clean_text <- function(x) str_squish(str_replace_all(str_to_lower(x), "[^a-z ]", " "))
+it   <- mutate(it,   across(c(pros, cons), clean_text))
+data <- mutate(data, across(c(pros, cons), clean_text))
+```
+
+## Most frequent words
+
+```{r top-words}
+top_words <- function(df, column, n = 40) {
+  df |>
+    select(text = {{ column }}) |>
+    unnest_tokens(word, text) |>
+    anti_join(stop_words, by = "word") |>
+    count(word, sort = TRUE) |>
+    slice_head(n = n)
+}
+top_words(it, pros); top_words(it, cons)
+top_words(data, pros); top_words(data, cons)
+```
+
+## AFINN sentiment and correlations
+
+Each review gets the sum of AFINN scores of its words (pros and cons separately),
+min-max rescaled to the 1-5 rating scale.
+
+```{r sentiment}
+afinn <- get_sentiments("afinn")
+
+afinn_score <- function(text) {
+  s <- tibble(id = seq_along(text), text = coalesce(text, "")) |>
+    unnest_tokens(word, text) |>
+    left_join(afinn, by = "word") |>
+    group_by(id) |>
+    summarise(score = sum(value, na.rm = TRUE))
+  out <- rep(NA_real_, length(text))   # reviews with no words stay NA
+  out[s$id] <- s$score
+  out
+}
+
+scale_to_1_5 <- function(x) round(1 + (x - min(x, na.rm = TRUE)) * 4 / diff(range(x, na.rm = TRUE)))
+
+add_sentiment <- function(df) {
+  mutate(df, numeric_pros = scale_to_1_5(afinn_score(pros)),
+             numeric_cons = scale_to_1_5(afinn_score(cons)))
+}
+it   <- add_sentiment(it)
+data <- add_sentiment(data)
+
+plot_corr <- function(df, title) {
+  corr <- cor(select(df, all_of(rating_cols), numeric_pros, numeric_cons),
+              use = "pairwise.complete.obs")
+  corrplot(corr, method = "color", type = "upper", tl.col = "black",
+           addCoef.col = "black", title = title, mar = c(0, 0, 2, 0))
+}
+plot_corr(it, "IT")
+plot_corr(data, "DATA")
+```
+
+## Companies with the most reviews
+
+```{r companies}
+top_companies <- function(df, n = 10) {
+  df |>
+    mutate(company = str_replace_all(
+      str_match(firm_link, "Reviews/([A-Za-z0-9\\-]+)-Reviews-E")[, 2], "-", " ")) |>
+    count(company, sort = TRUE, name = "reviews") |>
+    drop_na(company) |>
+    slice_head(n = n)
+}
+top_companies(it)
+top_companies(data)
+```
+
+## Topic modelling (LDA) of the pros
+
+```{r lda, message = FALSE}
+lda_top_terms <- function(df, k = 6) {
+  dtm <- df |>
+    mutate(doc_id = row_number()) |>
+    filter(!is.na(pros), pros != "") |>
+    unnest_tokens(word, pros) |>
+    anti_join(stop_words, by = "word") |>
+    mutate(word = lemmatize_words(word)) |>
+    filter(str_detect(word, "^[a-z]+$")) |>
+    count(doc_id, word) |>
+    cast_dtm(doc_id, word, n)
+  LDA(dtm, k = k, control = list(seed = 123)) |>
+    tidy(matrix = "beta") |>
+    group_by(topic) |>
+    slice_max(beta, n = 10)
+}
+lda_top_terms(it)
+lda_top_terms(data)
+```
+
+## Reviews over time
+
+```{r time}
+reviews_both <- bind_rows(IT = it, DATA = data, .id = "group")
+
+reviews_both |>
+  mutate(month = floor_date(mdy(date), "month")) |>
+  group_by(group, month) |>
+  summarise(`Number of reviews` = n(), `Mean rating` = mean(rating), .groups = "drop") |>
+  pivot_longer(-c(group, month)) |>
+  ggplot(aes(month, value, colour = group)) +
+  geom_line() +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  labs(title = "Monthly reviews: IT vs DATA", x = NULL, y = NULL) +
+  theme_minimal()
+```
+
+## Employment status and tenure
+
+```{r tenure}
+tenure_levels <- c("less than 1 year", "more than 1 year", "more than 3 years",
+                   "more than 5 years", "more than 8 years", "more than 10 years", "unknown")
+
+reviews_both |>
+  mutate(
+    emp_status = case_when(str_detect(status, regex("current", ignore_case = TRUE)) ~ "Current",
+                           str_detect(status, regex("former",  ignore_case = TRUE)) ~ "Former",
+                           TRUE ~ "Other"),
+    tenure = str_extract(str_to_lower(status), "(less|more) than [0-9]+ years?") |>
+      coalesce("unknown") |>
+      factor(levels = tenure_levels)
+  ) |>
+  group_by(group, tenure, emp_status) |>
+  summarise(mean_rating = mean(rating), n = n(), .groups = "drop") |>
+  ggplot(aes(tenure, mean_rating, fill = emp_status)) +
+  geom_col(position = "dodge") +
+  facet_wrap(~ group) +
+  labs(title = "Mean rating by tenure and employment status",
+       x = "Tenure", y = "Mean rating", fill = "Status") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```

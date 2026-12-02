@@ -1,0 +1,104 @@
+---
+title: "Part 3 – Linear regression models and diagnostics"
+author: "Jan Miklaszewski"
+date: "2025-12-02"
+output: html_document
+---
+
+Input: `data/IT_clean.csv` and `data/DATA_clean.csv` from Part 2.
+
+```{r setup, message = FALSE}
+library(tidyverse)
+library(lmtest)     # BP, GQ, HMC, DW, BG, Rainbow, RESET tests
+library(nortest)    # Anderson-Darling normality test
+library(sandwich)   # HC3 robust standard errors
+
+it_clean   <- read_csv("data/IT_clean.csv",   show_col_types = FALSE)
+data_clean <- read_csv("data/DATA_clean.csv", show_col_types = FALSE)
+
+# Same equal-size samples as in Part 2
+set.seed(123)
+n <- min(nrow(it_clean), nrow(data_clean))
+samples <- list(IT   = slice_sample(it_clean,   n = n),
+                DATA = slice_sample(data_clean, n = n))
+
+predictors <- c("Culture...Values", "Diversity...Inclusion", "Career.Opportunities",
+                "Compensation.and.Benefits", "Senior.Management", "Work.Life.Balance")
+full_formula <- reformulate(predictors, response = "rating")
+```
+
+## Models
+
+Full model vs forward and backward stepwise selection (AIC).
+
+```{r models}
+models <- map(samples, ~ lm(full_formula, data = .x))
+
+for (g in names(samples)) {
+  forward  <- step(lm(rating ~ 1, data = samples[[g]]), scope = full_formula,
+                   direction = "forward", trace = 0)
+  backward <- step(models[[g]], direction = "backward", trace = 0)
+  cat(g, "- forward, backward and full model use the same predictors:",
+      setequal(labels(terms(forward)), predictors) &&
+        setequal(labels(terms(backward)), predictors), "\n")
+}
+
+map(models, summary)
+
+# Coefficients with heteroskedasticity-robust (HC3) standard errors
+map(models, ~ coeftest(.x, vcov = vcovHC(.x, type = "HC3")))
+
+# In-sample fit
+map_dfr(models, function(m) {
+  e <- residuals(m)
+  tibble(MAE = mean(abs(e)), RMSE = sqrt(mean(e^2)),
+         R2 = summary(m)$r.squared, adj_R2 = summary(m)$adj.r.squared)
+}, .id = "model")
+```
+
+## Assumption tests
+
+```{r tests}
+white_formula <- reformulate(c(sprintf("(%s)^2", paste(predictors, collapse = " + ")),
+                               sprintf("I(%s^2)", predictors)))
+
+run_tests <- function(m, df) {
+  tests <- list(
+    "Anderson-Darling (normality)"         = ad.test(residuals(m)),
+    "Breusch-Pagan (studentized)"          = bptest(m),
+    "White (classic BP, squares + interactions)" =
+      bptest(m, white_formula, data = df, studentize = FALSE),
+    "Goldfeld-Quandt"                      = gqtest(m),
+    "Harrison-McCabe"                      = hmctest(m),
+    "Durbin-Watson"                        = dwtest(m),
+    "Breusch-Godfrey (order 6)"            = bgtest(m, order = 6),
+    "Rainbow"                              = raintest(m),
+    "RESET (powers 2-3)"                   = resettest(m, power = 2:3)
+  )
+  tibble(test      = names(tests),
+         statistic = map_dbl(tests, ~ unname(.x$statistic)),
+         p_value   = map_dbl(tests, "p.value"))
+}
+map2(models, samples, run_tests)
+```
+
+## Residual plots and influential observations
+
+```{r influence, fig.height = 7}
+for (g in names(models)) {
+  par(mfrow = c(2, 2), oma = c(0, 0, 2, 0))
+  plot(models[[g]])
+  mtext(g, outer = TRUE, font = 2)
+}
+par(mfrow = c(1, 1))
+
+map_dfr(models, function(m) {
+  p <- length(coef(m)) - 1
+  n <- nobs(m)
+  cv <- covratio(m)
+  tibble(max_cooks_d        = max(cooks.distance(m)),
+         max_abs_dfbetas    = max(abs(dfbetas(m))),
+         pct_dffits_flagged = mean(abs(dffits(m)) > 2 * sqrt(p / n)) * 100,
+         pct_covratio_flagged = mean(cv < 1 - 3 * p / n | cv > 1 + 3 * p / n) * 100)
+}, .id = "model")
+```
