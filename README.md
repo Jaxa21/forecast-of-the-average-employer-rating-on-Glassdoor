@@ -24,16 +24,6 @@ IT ratings depend most on career opportunities, while DATA ratings depend most o
 of senior management. Both models show heteroskedasticity (Breusch–Pagan), so HC3 robust
 standard errors are reported alongside the OLS ones.
 
-## Repository structure
-
-| File | What it does |
-|:--|:--|
-| `job_classification.Rmd` | Step 1: classifies job titles into IT / DATA with regex dictionaries |
-| `eda.Rmd` | Step 2: cleans ratings, samples equal-size groups, text and sentiment exploration, correlations, top companies, LDA, time and tenure plots |
-| `models.Rmd` | Step 3: linear models, stepwise selection, robust SEs, assumption tests, influence measures |
-| `report/` | Final report (Markdown source, PDF and figures) |
-| `data/` | Input and intermediate data (not tracked by git) |
-
 ## How to reproduce
 
 1. Download `all_reviews.csv` from the Kaggle dataset linked above and put it in `data/`.
@@ -47,11 +37,3 @@ standard errors are reported alongside the OLS ones.
 4. Knit `job_classification.Rmd`, then `eda.Rmd`, then `models.Rmd`. Each one reads the
    previous one's output from `data/`. `models.Rmd` only needs `data/IT_clean.csv` and `data/DATA_clean.csv`.
 
-## Reproducibility notes
-
-- The sections *Multivariate analysis*, *Predictive character of the models* and
-  *Reputation effect and employer ranking* of the report (PCA, factor analysis, canonical
-  correlation, SEM with 80/20 validation, mixed models with bootstrap) were produced with
-  code that is not included in this repository.
-- The LDA topic models use a fixed seed (`123`); the topics in the report were obtained
-  without a seed, so the exact topics may differ slightly.
